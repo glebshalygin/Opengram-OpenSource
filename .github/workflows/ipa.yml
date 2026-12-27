@@ -1,0 +1,83 @@
+name: Opengram IPA
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: opengram-ipa
+  cancel-in-progress: false
+
+jobs:
+  ipa:
+    if: github.actor == github.repository_owner && !github.event.repository.private && github.ref == 'refs/heads/main'
+    runs-on: xcode-27
+    timeout-minutes: 330
+    env:
+      BASE: 4334a025cfdfcbf10ed5d98d5f07914797e7c19f
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check credentials and runner
+        run: |
+          set -euo pipefail
+          python3 ci.py validate
+          printf '%s\n' "$RECIPIENT" | openssl x509 -noout -checkend 21600
+        env:
+          RECIPIENT: ${{ vars.RECIPIENT_PEM }}
+        # Select the same Xcode as the pinned upstream.
+      - name: Select Xcode
+        run: |
+          set -euo pipefail
+          sudo xcode-select -s /Applications/Xcode_27.1.app/Contents/Developer
+          xcodebuild -version
+          df -h .
+
+      - name: Fetch pinned Telegram and apply Opengram
+        run: |
+          set -euo pipefail
+          git init ios
+          cd ios
+          git remote add origin https://github.com/TelegramMessenger/Telegram-iOS.git
+          git fetch --no-tags --depth=1 origin "$BASE"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$BASE"
+          git apply --index ../Opengram.patch
+          git submodule update --init --recursive --depth 1 --jobs 4
+          python3 opengram.py check
+          python3 ../test_local.py
+          df -h .
+
+      - name: Prepare local build configuration
+        run: python3 ci.py configure
+
+      - name: Build ARM64 for local signing
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          python3 -u build-system/Make/Make.py build \
+            --configurationPath="$RUNNER_TEMP/opengram.json" \
+            --codesigningInformationPath=build-system/fake-codesigning \
+            --configuration=release_arm64 \
+            --buildNumber="$((100005 + GITHUB_RUN_NUMBER))"
+          df -h .
+
+      - name: Prepare archive for Windows signing
+        run: python3 ci.py package
+
+      - name: Encrypt the test archive for its recipient
+        env:
+          RECIPIENT: ${{ vars.RECIPIENT_PEM }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$RECIPIENT" > "$RUNNER_TEMP/recipient.pem"
+          openssl smime -encrypt -aes256 -binary -in dist/Opengram.ipa -outform DER -out dist/Opengram.ipa.enc "$RUNNER_TEMP/recipient.pem"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Opengram-iPhone-${{ github.run_number }}
+          path: dist/Opengram.ipa.enc
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
